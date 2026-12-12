@@ -29,3 +29,8 @@ Thumbs.db
 
 # CI build log
 build.log
+
+# ESP-IDF generated files
+firmware/sdkconfig.*
+!firmware/sdkconfig.defaults
+firmware/managed_components/

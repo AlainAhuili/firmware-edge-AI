@@ -1,159 +1,263 @@
-// Week 1, step 1: board check.
+// Board check, ESP-IDF version (migrated from Arduino).
 //
 // Verifies that the board is the expected N16R8 (16 MB flash, 8 MB PSRAM),
 // scans the I2C bus for the MPU-6050, OLED and INA219, reads the MPU-6050's
-// WHO_AM_I register, and blinks the RGB LED so a working upload is visible.
-// Open the serial monitor at 115200 baud and press the board's RST button to
-// see the report again.
+// WHO_AM_I register, and blinks the on-board RGB LED green (all checks
+// passed) or red. Press the BOOT button to run the check again.
+//
+// Uses ESP-IDF's native APIs: the i2c_master driver, esp_flash/esp_psram for
+// the memory checks, and the RMT-based led_strip component for the WS2812.
 
-#include <Arduino.h>
-#include <Wire.h>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 
 #include "board_config.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "esp_chip_info.h"
+#include "esp_err.h"
+#include "esp_flash.h"
+#include "esp_heap_caps.h"
+#include "esp_idf_version.h"
+#include "esp_log.h"
+#include "esp_psram.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "led_strip.h"
+#include "sdkconfig.h"
 
 namespace {
 
+constexpr uint32_t kBlinkHalfPeriodMs = 500;
+constexpr uint32_t kButtonPollMs = 20;
+constexpr int kButtonDebouncePolls = 3;  // 3 x 20 ms = 60 ms stable press
+constexpr uint8_t kLedBrightness = 40;
+
 int g_checks_failed = 0;
+i2c_master_bus_handle_t g_i2c_bus = nullptr;
+led_strip_handle_t g_led = nullptr;
 
-void check(bool ok, const char* what) {
-  Serial.printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
-  if (!ok) {
-    ++g_checks_failed;
-  }
-}
-
-const char* name_for_address(uint8_t address) {
-  switch (address) {
-    case 0x68:
-    case 0x69:
-      return "MPU-6050 accelerometer/gyro";
-    case 0x3C:
-    case 0x3D:
-      return "SSD1306 OLED";
-    case 0x40:
-      return "INA219 current sensor";
-    default:
-      return "unknown device";
-  }
-}
-
-void report_chip() {
-  Serial.println("Chip");
-  Serial.printf("  Model: %s rev %d, %d cores @ %lu MHz\n", ESP.getChipModel(),
-                ESP.getChipRevision(), ESP.getChipCores(),
-                static_cast<unsigned long>(ESP.getCpuFreqMHz()));
-  Serial.printf("  Flash: %lu MB\n",
-                static_cast<unsigned long>(ESP.getFlashChipSize() / (1024 * 1024)));
-  Serial.printf("  PSRAM: %lu MB (free %lu KB)\n",
-                static_cast<unsigned long>(ESP.getPsramSize() / (1024 * 1024)),
-                static_cast<unsigned long>(ESP.getFreePsram() / 1024));
-  Serial.printf("  Internal heap free: %lu KB\n",
-                static_cast<unsigned long>(ESP.getFreeHeap() / 1024));
-  Serial.printf("  SDK: %s\n", ESP.getSdkVersion());
-
-  check(ESP.getFlashChipSize() == board::kExpectedFlashBytes, "16 MB flash");
-  check(ESP.getPsramSize() >= board::kExpectedPsramBytes - 512u * 1024u,
-        "8 MB PSRAM (a few hundred KB are reserved by the system)");
-}
-
-bool i2c_device_present(uint8_t address) {
-  Wire.beginTransmission(address);
-  return Wire.endTransmission() == 0;
-}
-
-int scan_i2c_bus() {
-  Serial.printf("I2C scan (SDA=%d, SCL=%d)\n", board::kI2cSda, board::kI2cScl);
-  int found = 0;
-  for (uint8_t address = 0x08; address < 0x78; ++address) {
-    if (i2c_device_present(address)) {
-      Serial.printf("  0x%02X  %s\n", address, name_for_address(address));
-      ++found;
+void check(bool ok, const char* what)
+{
+    std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) {
+        ++g_checks_failed;
     }
-  }
-  if (found == 0) {
-    Serial.println("  no devices: check wiring (VCC 3V3, GND, SDA, SCL)");
-  }
-  return found;
 }
 
-bool read_register(uint8_t device, uint8_t reg, uint8_t& value) {
-  Wire.beginTransmission(device);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) {
-    return false;
-  }
-  if (Wire.requestFrom(device, static_cast<uint8_t>(1)) != 1) {
-    return false;
-  }
-  value = static_cast<uint8_t>(Wire.read());
-  return true;
+const char* name_for_address(uint8_t address)
+{
+    switch (address) {
+        case 0x68:
+        case 0x69:
+            return "MPU-6050 accelerometer/gyro";
+        case 0x3C:
+        case 0x3D:
+            return "SSD1306 OLED";
+        case 0x40:
+            return "INA219 current sensor";
+        default:
+            return "unknown device";
+    }
 }
 
-void check_mpu6050() {
-  Serial.println("MPU-6050");
-  uint8_t who_am_i = 0;
-  if (!read_register(board::kMpu6050Address, board::kMpuWhoAmIRegister, who_am_i)) {
-    check(false, "MPU-6050 answers at 0x68");
-    return;
-  }
-  Serial.printf("  WHO_AM_I = 0x%02X\n", who_am_i);
-  const bool genuine = who_am_i == 0x68;
-  const bool clone = who_am_i == 0x70 || who_am_i == 0x72;
-  check(genuine || clone, genuine ? "genuine MPU-6050"
-                                  : "MPU-6500-compatible clone (usable)");
+// ---------------------------------------------------------------- hardware init
+
+void init_led()
+{
+    led_strip_config_t strip_cfg = {};
+    strip_cfg.strip_gpio_num = board::kRgbLedGpio;
+    strip_cfg.max_leds = 1;
+    strip_cfg.led_model = LED_MODEL_WS2812;
+
+    led_strip_rmt_config_t rmt_cfg = {};
+    rmt_cfg.resolution_hz = 10 * 1000 * 1000;  // 10 MHz: 0.1 us per RMT tick
+
+    ESP_ERROR_CHECK(led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &g_led));
+    ESP_ERROR_CHECK(led_strip_clear(g_led));
 }
 
+void set_led(uint8_t red, uint8_t green)
+{
+    ESP_ERROR_CHECK(led_strip_set_pixel(g_led, 0, red, green, 0));
+    ESP_ERROR_CHECK(led_strip_refresh(g_led));
+}
 
-void run_board_check() {
-  g_checks_failed = 0;
-  Serial.println();
-  Serial.println("=== firmware-edge-AI board check ===");
-  report_chip();
+void init_boot_button()
+{
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << board::kBootButtonGpio;
+    cfg.mode = GPIO_MODE_INPUT;
+    cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    ESP_ERROR_CHECK(gpio_config(&cfg));
+}
 
-  scan_i2c_bus();
-  if (i2c_device_present(board::kMpu6050Address)) {
-    check_mpu6050();
-  } else {
-    Serial.println("MPU-6050 not found at 0x68 (skipping WHO_AM_I check)");
-  }
+bool boot_button_pressed()
+{
+    return gpio_get_level(static_cast<gpio_num_t>(board::kBootButtonGpio)) == 0;
+}
 
-  Serial.printf("=== %s: %d check(s) failed ===\n",
+void init_i2c()
+{
+    // Zero-initialise, then set fields by name: robust against field order and
+    // new members in later ESP-IDF versions.
+    i2c_master_bus_config_t cfg = {};
+    cfg.i2c_port = I2C_NUM_0;
+    cfg.sda_io_num = static_cast<gpio_num_t>(board::kI2cSda);
+    cfg.scl_io_num = static_cast<gpio_num_t>(board::kI2cScl);
+    cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    cfg.glitch_ignore_cnt = 7;
+    cfg.flags.enable_internal_pullup = true;  // the breakout boards also have pull-ups
+    ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &g_i2c_bus));
+
+    // Probing empty addresses is expected to NACK; keep the driver quiet about it.
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
+}
+
+// ---------------------------------------------------------------- checks
+
+void report_chip()
+{
+    esp_chip_info_t info;
+    esp_chip_info(&info);
+
+    uint32_t flash_bytes = 0;
+    const esp_err_t flash_err = esp_flash_get_size(nullptr, &flash_bytes);
+    const size_t psram_bytes = esp_psram_is_initialized() ? esp_psram_get_size() : 0;
+
+    std::printf("Chip\n");
+    std::printf("  Model: ESP32-S3 rev v%d.%d, %d cores @ %d MHz\n", info.revision / 100,
+                info.revision % 100, info.cores, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+    std::printf("  Flash: %" PRIu32 " MB\n", flash_bytes / (1024u * 1024u));
+    std::printf("  PSRAM: %zu MB (free %zu KB)\n", psram_bytes / (1024u * 1024u),
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024u);
+    std::printf("  Internal heap free: %zu KB\n",
+                heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u);
+    std::printf("  ESP-IDF: %s\n", esp_get_idf_version());
+
+    check(info.model == CHIP_ESP32S3, "chip is an ESP32-S3");
+    check(flash_err == ESP_OK && flash_bytes == board::kExpectedFlashBytes, "16 MB flash");
+    check(psram_bytes >= board::kExpectedPsramBytes - 512u * 1024u,
+          "8 MB PSRAM (a few hundred KB are reserved by the system)");
+}
+
+bool i2c_device_present(uint8_t address)
+{
+    return i2c_master_probe(g_i2c_bus, address, board::kI2cTimeoutMs) == ESP_OK;
+}
+
+int scan_i2c_bus()
+{
+    std::printf("I2C scan (SDA=%d, SCL=%d)\n", board::kI2cSda, board::kI2cScl);
+    int found = 0;
+    for (uint8_t address = 0x08; address < 0x78; ++address) {
+        if (i2c_device_present(address)) {
+            std::printf("  0x%02X  %s\n", address, name_for_address(address));
+            ++found;
+        }
+    }
+    if (found == 0) {
+        std::printf("  no devices: check wiring (VCC 3V3, GND, SDA, SCL)\n");
+    }
+    return found;
+}
+
+bool read_register(uint8_t device, uint8_t reg, uint8_t& value)
+{
+    i2c_device_config_t dev_cfg = {};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.device_address = device;
+    dev_cfg.scl_speed_hz = board::kI2cFrequencyHz;
+
+    i2c_master_dev_handle_t dev = nullptr;
+    if (i2c_master_bus_add_device(g_i2c_bus, &dev_cfg, &dev) != ESP_OK) {
+        return false;
+    }
+    // Write the register address, then read one byte (repeated start).
+    const esp_err_t err =
+        i2c_master_transmit_receive(dev, &reg, 1, &value, 1, board::kI2cTimeoutMs);
+    i2c_master_bus_rm_device(dev);
+    return err == ESP_OK;
+}
+
+void check_mpu6050()
+{
+    std::printf("MPU-6050\n");
+    uint8_t who_am_i = 0;
+    if (!read_register(board::kMpu6050Address, board::kMpuWhoAmIRegister, who_am_i)) {
+        check(false, "MPU-6050 answers at 0x68");
+        return;
+    }
+    std::printf("  WHO_AM_I = 0x%02X\n", who_am_i);
+    const bool genuine = who_am_i == 0x68;
+    const bool clone = who_am_i == 0x70 || who_am_i == 0x72;
+    check(genuine || clone,
+          genuine ? "genuine MPU-6050" : "MPU-6500-compatible clone (usable)");
+}
+
+void run_board_check()
+{
+    g_checks_failed = 0;
+    std::printf("\n=== firmware-edge-AI board check ===\n");
+    report_chip();
+
+    scan_i2c_bus();
+    if (i2c_device_present(board::kMpu6050Address)) {
+        check_mpu6050();
+    } else {
+        std::printf("MPU-6050 not found at 0x68 (skipping WHO_AM_I check)\n");
+    }
+
+    std::printf("=== %s: %d check(s) failed ===\n",
                 g_checks_failed == 0 ? "ALL PASSED" : "ATTENTION", g_checks_failed);
-  Serial.println("(press Enter in the serial monitor to run the check again)");
+    std::printf("(press the BOOT button to run the check again)\n");
+    std::fflush(stdout);
 }
 
 }  // namespace
 
-void setup() {
-  Serial.begin(115200);
-  // Over the native USB port the serial connection only exists once the PC has
-  // re-attached after reset. Wait up to 5 s for it, so the report isn't printed
-  // into the void; over the UART port Serial is ready at once.
-  const uint32_t start = millis();
-  while (!Serial && millis() - start < board::kSerialWaitMs) {
-    delay(10);
-  }
+extern "C" void app_main(void)
+{
+    init_led();
+    init_boot_button();
+    init_i2c();
 
-  Wire.begin(board::kI2cSda, board::kI2cScl, board::kI2cFrequencyHz);
-  run_board_check();
-}
-
-void loop() {
-  // Any input from the serial monitor re-runs the check, so the report can be
-  // seen even if the monitor attached after the board started.
-  if (Serial.available() > 0) {
-    while (Serial.available() > 0) {
-      Serial.read();
-    }
+    // Give the serial monitor time to attach after reset.
+    vTaskDelay(pdMS_TO_TICKS(board::kStartupDelayMs));
     run_board_check();
-  }
 
-  // Green blink = all checks passed; red blink = a check failed. RGB_BUILTIN is
-  // the on-board WS2812 (GPIO 48 on DevKitC-1 v1.0, GPIO 38 on v1.1 boards).
-  const uint8_t red = g_checks_failed ? 40 : 0;
-  const uint8_t green = g_checks_failed ? 0 : 40;
-  neopixelWrite(RGB_BUILTIN, red, green, 0);
-  delay(500);
-  neopixelWrite(RGB_BUILTIN, 0, 0, 0);
-  delay(500);
+    // Main loop: poll the BOOT button (debounced, edge-triggered) and blink
+    // the LED green (all passed) or red (a check failed).
+    TickType_t last_toggle = xTaskGetTickCount();
+    bool led_on = false;
+    bool button_was_down = false;
+    int pressed_polls = 0;
+
+    for (;;) {
+        pressed_polls = boot_button_pressed() ? pressed_polls + 1 : 0;
+        const bool button_down = pressed_polls >= kButtonDebouncePolls;
+        if (button_down && !button_was_down) {
+            run_board_check();
+        }
+        button_was_down = button_down;
+
+        const TickType_t now = xTaskGetTickCount();
+        if (now - last_toggle >= pdMS_TO_TICKS(kBlinkHalfPeriodMs)) {
+            last_toggle = now;
+            led_on = !led_on;
+            if (led_on) {
+                const uint8_t red = g_checks_failed ? kLedBrightness : 0;
+                const uint8_t green = g_checks_failed ? 0 : kLedBrightness;
+                set_led(red, green);
+            } else {
+                ESP_ERROR_CHECK(led_strip_clear(g_led));
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(kButtonPollMs));
+    }
 }
