@@ -6,8 +6,8 @@
 
 namespace board {
 
-// How long setup() waits for the PC to open the USB serial port after reset.
-constexpr uint32_t kSerialWaitMs = 5000;
+// Delay before the first report, so the serial monitor can attach after reset.
+constexpr uint32_t kStartupDelayMs = 2000;
 
 // I2C bus shared by MPU-6050 (accelerometer), SSD1306 OLED and INA219.
 constexpr int kI2cSda = 8;
@@ -17,6 +17,15 @@ constexpr uint32_t kI2cFrequencyHz = 400000;  // fast mode; all three parts supp
 // What the N16R8 module must report. Clone boards sometimes ship other modules.
 constexpr uint32_t kExpectedFlashBytes = 16u * 1024u * 1024u;
 constexpr uint32_t kExpectedPsramBytes = 8u * 1024u * 1024u;
+
+// On-board WS2812 RGB LED: GPIO 48 on DevKitC-1 v1.0, GPIO 38 on v1.1 boards.
+constexpr int kRgbLedGpio = 48;
+
+// BOOT button (active low, free to use after boot). Pressing it re-runs the check.
+constexpr int kBootButtonGpio = 0;
+
+// I2C transaction timeout.
+constexpr int kI2cTimeoutMs = 50;
 
 // Known I2C addresses on this setup.
 constexpr uint8_t kMpu6050Address = 0x68;  // 0x69 if its AD0 pin is pulled high
