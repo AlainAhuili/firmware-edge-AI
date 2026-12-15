@@ -58,3 +58,23 @@ The current firmware is a board check: it verifies 16 MB flash and 8 MB PSRAM,
 scans the I2C bus, reads the MPU-6050's WHO_AM_I register and blinks the RGB LED
 green (all checks passed) or red. Press the board's **BOOT** button to print the
 report again. CI builds the firmware on every pull request.
+
+The firmware also samples an analog input on GPIO 1 (ADC1 channel 0) at 100 Hz
+into a 32-sample sliding window (`firmware/lib/sensor_window/`) and prints the
+window mean 10 times per second: a walking skeleton for the later model inference.
+
+Logic lives in `firmware/lib/` so it can be unit tested on the host;
+`firmware/src/` is the thin hardware layer.
+
+```bash
+pio test -d firmware -e native          # host unit tests, no board needed
+pio check -d firmware -e esp32s3-n16r8  # static analysis (cppcheck)
+```
+
+## Deployment pipeline
+
+`.github/workflows/firmware.yml` is the commit stage: host unit tests, static
+analysis and a single build run on every PR that touches `firmware/`. The build
+produces one versioned artifact (`firmware-esp32s3-n16r8-<sha>`: binaries, `SHA256SUMS`,
+`build-info.json`, size report). Later stages (hardware-in-the-loop, staged OTA)
+promote that exact artifact instead of rebuilding.

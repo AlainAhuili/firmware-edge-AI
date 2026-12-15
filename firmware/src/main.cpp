@@ -1,12 +1,17 @@
-// Board check, ESP-IDF version (migrated from Arduino).
+// Board check plus sensor-window walking skeleton, ESP-IDF version.
 //
 // Verifies that the board is the expected N16R8 (16 MB flash, 8 MB PSRAM),
 // scans the I2C bus for the MPU-6050, OLED and INA219, reads the MPU-6050's
 // WHO_AM_I register, and blinks the on-board RGB LED green (all checks
 // passed) or red. Press the BOOT button to run the check again.
 //
+// After the first check, a separate task samples an analog input at 100 Hz
+// into a sliding window and prints the window mean. The model inference step
+// replaces that print in a later iteration.
+//
 // Uses ESP-IDF's native APIs: the i2c_master driver, esp_flash/esp_psram for
-// the memory checks, and the RMT-based led_strip component for the WS2812.
+// the memory checks, the RMT-based led_strip component for the WS2812, and
+// the adc_oneshot driver for the analog input.
 
 #include <cinttypes>
 #include <cstddef>
@@ -16,6 +21,7 @@
 #include "board_config.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_chip_info.h"
 #include "esp_err.h"
 #include "esp_flash.h"
@@ -26,6 +32,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "led_strip.h"
+#include "ring_buffer.h"
 #include "sdkconfig.h"
 
 namespace {
@@ -34,6 +41,13 @@ constexpr uint32_t kBlinkHalfPeriodMs = 500;
 constexpr uint32_t kButtonPollMs = 20;
 constexpr int kButtonDebouncePolls = 3;  // 3 x 20 ms = 60 ms stable press
 constexpr uint8_t kLedBrightness = 40;
+
+// Sensor window: 100 Hz sampling, 32-sample window, mean printed at 10 Hz.
+constexpr uint32_t kSamplePeriodMs = 10;
+constexpr std::size_t kWindowSize = 32;
+constexpr uint32_t kPrintEverySamples = 10;
+constexpr uint32_t kSamplerStackBytes = 4096;
+constexpr UBaseType_t kSamplerPriority = 5;
 
 int g_checks_failed = 0;
 i2c_master_bus_handle_t g_i2c_bus = nullptr;
@@ -116,6 +130,59 @@ void init_i2c()
 
     // Probing empty addresses is expected to NACK; keep the driver quiet about it.
     esp_log_level_set("i2c.master", ESP_LOG_NONE);
+}
+
+// ---------------------------------------------------------------- sensor window
+
+// Owns the ADC unit and the window; both are only touched from this task, so
+// the (not thread-safe) RingBuffer needs no lock.
+void sampler_task(void* /*arg*/)
+{
+    adc_unit_t unit = ADC_UNIT_1;
+    adc_channel_t channel = ADC_CHANNEL_0;
+    ESP_ERROR_CHECK(adc_oneshot_io_to_channel(board::kSensorAdcGpio, &unit, &channel));
+
+    adc_oneshot_unit_handle_t adc = nullptr;
+    adc_oneshot_unit_init_cfg_t unit_cfg = {};
+    unit_cfg.unit_id = unit;
+    unit_cfg.ulp_mode = ADC_ULP_MODE_DISABLE;
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &adc));
+
+    adc_oneshot_chan_cfg_t chan_cfg = {};
+    chan_cfg.atten = ADC_ATTEN_DB_12;         // full 0..~3.1 V input range
+    chan_cfg.bitwidth = ADC_BITWIDTH_12;      // 0..4095, as analogReadResolution(12)
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc, channel, &chan_cfg));
+
+    RingBuffer<uint16_t, kWindowSize> window;
+    uint32_t samples = 0;
+    TickType_t last_wake = xTaskGetTickCount();
+
+    for (;;) {
+        // Fixed-rate wake-up: no drift from the time spent in the loop body.
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kSamplePeriodMs));
+
+        int raw = 0;
+        if (adc_oneshot_read(adc, channel, &raw) != ESP_OK) {
+            continue;
+        }
+
+        if (window.full()) {
+            uint16_t oldest = 0;
+            window.pop(oldest);  // slide the window by one sample
+        }
+        window.push(static_cast<uint16_t>(raw));
+
+        if (window.full() && ++samples % kPrintEverySamples == 0) {
+            std::printf("mean=%.1f\n", static_cast<double>(window_mean(window)));
+        }
+    }
+}
+
+void start_sampler()
+{
+    const BaseType_t ok = xTaskCreate(sampler_task, "sampler", kSamplerStackBytes, nullptr,
+                                      kSamplerPriority, nullptr);
+    ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
 // ---------------------------------------------------------------- checks
@@ -229,6 +296,7 @@ extern "C" void app_main(void)
     // Give the serial monitor time to attach after reset.
     vTaskDelay(pdMS_TO_TICKS(board::kStartupDelayMs));
     run_board_check();
+    start_sampler();
 
     // Main loop: poll the BOOT button (debounced, edge-triggered) and blink
     // the LED green (all passed) or red (a check failed).

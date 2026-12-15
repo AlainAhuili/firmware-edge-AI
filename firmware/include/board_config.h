@@ -24,6 +24,10 @@ constexpr int kRgbLedGpio = 48;
 // BOOT button (active low, free to use after boot). Pressing it re-runs the check.
 constexpr int kBootButtonGpio = 0;
 
+// Analog sensor input for the sliding window: GPIO 1 = ADC1 channel 0.
+// ADC1 only: ADC2 is shared with Wi-Fi and unusable while it is on.
+constexpr int kSensorAdcGpio = 1;
+
 // I2C transaction timeout.
 constexpr int kI2cTimeoutMs = 50;
 

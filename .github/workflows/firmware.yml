@@ -1,3 +1,13 @@
+# Firmware deployment pipeline (Continuous Delivery, Farley style).
+#
+#   commit stage ──┬── unit tests (host, no hardware)
+#                  ├── static analysis (cppcheck)
+#                  └── build ONCE ──> versioned artifact (firmware.bin + sha256)
+#
+# The build only runs after tests and analysis pass, so every uploaded artifact
+# comes from a green run. Later stages (hardware-in-the-loop, staged OTA)
+# download this exact artifact instead of rebuilding, so what was tested is
+# what ships.
 name: Firmware
 
 on:
@@ -6,33 +16,98 @@ on:
     paths: ["firmware/**", ".github/workflows/firmware.yml"]
   pull_request:
     paths: ["firmware/**", ".github/workflows/firmware.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: firmware
+
+env:
+  PLATFORMIO_VERSION: "6.2.0"
+  PIO_ENV: esp32s3-n16r8
+
 jobs:
-  build:
-    name: Build ESP32-S3 firmware
+  unit-tests:
+    name: Host unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Cache PlatformIO toolchains
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: ~/.platformio
-          key: pio-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
-      - run: pip install platformio
+          key: pio-native-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install "platformio==${PLATFORMIO_VERSION}"
+      - name: Host unit tests
+        run: pio test -e native
+
+  static-analysis:
+    name: Static analysis (cppcheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-esp32s3-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install "platformio==${PLATFORMIO_VERSION}"
+      - name: cppcheck
+        run: pio check -e "$PIO_ENV" --fail-on-defect=medium
+
+  build:
+    name: Build ESP32-S3 firmware
+    needs: [unit-tests, static-analysis]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-esp32s3-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install "platformio==${PLATFORMIO_VERSION}"
       - name: Build
         # tee keeps the log for the size report; pipefail (Actions default) keeps pio's exit code
-        run: pio run -d firmware | tee build.log
+        run: pio run -e "$PIO_ENV" | tee build.log
+      - name: Package artifact
+        env:
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p dist
+          out=".pio/build/$PIO_ENV"
+          cp "$out/firmware.bin" "$out/bootloader.bin" "$out/partitions.bin" dist/
+          (cd dist && sha256sum ./*.bin > SHA256SUMS)
+          printf '{"git_sha":"%s","board":"esp32-s3-devkitc-1","env":"%s"}\n' \
+            "$GIT_SHA" "$PIO_ENV" > dist/build-info.json
+          grep -E '^(RAM|Flash):' build.log > dist/size.txt || echo 'size lines not found in build output' > dist/size.txt
       - name: Flash and RAM usage
         run: |
           {
             echo '### Firmware size'
             echo '```'
-            grep -E '^(RAM|Flash):' build.log || echo 'size lines not found in build output'
+            cat dist/size.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ env.PIO_ENV }}-${{ github.sha }}
+          path: firmware/dist/
+          retention-days: 30
+          if-no-files-found: error
