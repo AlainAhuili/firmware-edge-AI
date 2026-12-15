@@ -27,3 +27,11 @@ firmware/dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# CI build log
+build.log
+
+# ESP-IDF generated files
+firmware/sdkconfig.*
+!firmware/sdkconfig.defaults
+firmware/managed_components/

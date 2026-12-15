@@ -1,0 +1,4 @@
+# Managed components (ESP-IDF Component Manager)
+dependencies:
+  # RMT-based driver for the on-board WS2812 RGB LED
+  espressif/led_strip: "^2.5.0"
