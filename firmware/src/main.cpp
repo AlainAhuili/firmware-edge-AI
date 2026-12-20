@@ -34,6 +34,7 @@
 #include "led_strip.h"
 #include "ring_buffer.h"
 #include "sdkconfig.h"
+#include "i2c_bus.hpp"
 
 namespace {
 
@@ -50,7 +51,6 @@ constexpr uint32_t kSamplerStackBytes = 4096;
 constexpr UBaseType_t kSamplerPriority = 5;
 
 int g_checks_failed = 0;
-i2c_master_bus_handle_t g_i2c_bus = nullptr;
 led_strip_handle_t g_led = nullptr;
 
 void check(bool ok, const char* what)
@@ -113,23 +113,6 @@ void init_boot_button()
 bool boot_button_pressed()
 {
     return gpio_get_level(static_cast<gpio_num_t>(board::kBootButtonGpio)) == 0;
-}
-
-void init_i2c()
-{
-    // Zero-initialise, then set fields by name: robust against field order and
-    // new members in later ESP-IDF versions.
-    i2c_master_bus_config_t cfg = {};
-    cfg.i2c_port = I2C_NUM_0;
-    cfg.sda_io_num = static_cast<gpio_num_t>(board::kI2cSda);
-    cfg.scl_io_num = static_cast<gpio_num_t>(board::kI2cScl);
-    cfg.clk_source = I2C_CLK_SRC_DEFAULT;
-    cfg.glitch_ignore_cnt = 7;
-    cfg.flags.enable_internal_pullup = true;  // the breakout boards also have pull-ups
-    ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &g_i2c_bus));
-
-    // Probing empty addresses is expected to NACK; keep the driver quiet about it.
-    esp_log_level_set("i2c.master", ESP_LOG_NONE);
 }
 
 // ---------------------------------------------------------------- sensor window
@@ -214,7 +197,7 @@ void report_chip()
 
 bool i2c_device_present(uint8_t address)
 {
-    return i2c_master_probe(g_i2c_bus, address, board::kI2cTimeoutMs) == ESP_OK;
+   return i2c_bus_probe(address);
 }
 
 int scan_i2c_bus()
@@ -235,20 +218,8 @@ int scan_i2c_bus()
 
 bool read_register(uint8_t device, uint8_t reg, uint8_t& value)
 {
-    i2c_device_config_t dev_cfg = {};
-    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-    dev_cfg.device_address = device;
-    dev_cfg.scl_speed_hz = board::kI2cFrequencyHz;
-
-    i2c_master_dev_handle_t dev = nullptr;
-    if (i2c_master_bus_add_device(g_i2c_bus, &dev_cfg, &dev) != ESP_OK) {
-        return false;
-    }
     // Write the register address, then read one byte (repeated start).
-    const esp_err_t err =
-        i2c_master_transmit_receive(dev, &reg, 1, &value, 1, board::kI2cTimeoutMs);
-    i2c_master_bus_rm_device(dev);
-    return err == ESP_OK;
+    return i2c_bus_write_read(device, &reg, 1, &value, 1);
 }
 
 void check_mpu6050()
@@ -291,7 +262,10 @@ extern "C" void app_main(void)
 {
     init_led();
     init_boot_button();
-    init_i2c();
+    if (!i2c_bus_init(board::kI2cSda, board::kI2cScl, board::kI2cFrequencyHz)) {
+        ESP_LOGE("main", "Failed to initialize I2C bus");
+        return;
+    }
 
     // Give the serial monitor time to attach after reset.
     vTaskDelay(pdMS_TO_TICKS(board::kStartupDelayMs));
