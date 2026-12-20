@@ -17,4 +17,8 @@ bool i2c_bus_write_read(uint8_t device,
 // Return true on success; false if no answer or timeout.
 bool i2c_bus_write(uint8_t device,
                         const uint8_t* tx, size_t tx_len);
+
+// Check whether a device answers at the given address.
+// Returns true if it acknowledges; false if no answer or the bus is not initialised.
+bool i2c_bus_probe(uint8_t device);
                        

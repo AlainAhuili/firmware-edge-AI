@@ -52,6 +52,8 @@ bool i2c_bus_init(int sda, int scl, uint32_t frequencyHz)
 
     g_frequencyHz = frequencyHz;
 
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
+
     return true;
 }
 
@@ -100,4 +102,13 @@ bool i2c_bus_write(uint8_t device,
         return false;
     }
     return true;
+}
+
+bool i2c_bus_probe(uint8_t device)
+{
+    if (g_i2c_bus == nullptr) {
+        ESP_LOGE("i2c_bus", "I2C bus not initialized");
+        return false;
+    }
+    return i2c_master_probe(g_i2c_bus, device, kI2cTimeoutMs) == ESP_OK;
 }
