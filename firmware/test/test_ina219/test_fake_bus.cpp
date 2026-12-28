@@ -1,15 +1,9 @@
-// Host tests for the fake INA219 bus itself (pio test -e native).
-// They pin down the fake's behaviour before the INA219 driver is tested against it.
+// Tests for the fake INA219 bus itself: they pin down its behaviour
+// before the driver is tested against it.
 #include <unity.h>
 
 #include "fake_i2c_bus.hpp"
 #include "i2c_bus.hpp"
-
-void setUp()
-{
-    fake_ina219::reset();
-}
-void tearDown() {}
 
 void test_probe_answers_only_at_ina219_address()
 {
@@ -77,9 +71,8 @@ void test_read_with_wrong_lengths_fails()
     TEST_ASSERT_FALSE(i2c_bus_write_read(0x40, &reg, 2, rx, 2));
 }
 
-int main()
+void run_fake_bus_tests()
 {
-    UNITY_BEGIN();
     RUN_TEST(test_probe_answers_only_at_ina219_address);
     RUN_TEST(test_reset_restores_power_on_config);
     RUN_TEST(test_write_three_bytes_stores_value_msbyte_first);
@@ -89,5 +82,4 @@ int main()
     RUN_TEST(test_write_to_wrong_address_fails);
     RUN_TEST(test_read_returns_msbyte_then_lsbyte);
     RUN_TEST(test_read_with_wrong_lengths_fails);
-    return UNITY_END();
 }
