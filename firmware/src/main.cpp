@@ -35,6 +35,7 @@
 #include "ring_buffer.h"
 #include "sdkconfig.h"
 #include "i2c_bus.hpp"
+#include "ina219.hpp"
 
 namespace {
 
@@ -237,6 +238,36 @@ void check_mpu6050()
           genuine ? "genuine MPU-6050" : "MPU-6500-compatible clone (usable)");
 }
 
+void check_ina219()
+{
+    std::printf("INA219\n");
+    Ina219::Config cfg;
+    cfg.address = board::kIna219Address;  // 0.1 ohm shunt, 3.2 A range (defaults)
+    Ina219 ina(cfg);
+    if (!ina.begin()) {
+        check(false, "INA219 configured and calibrated");
+        return;
+    }
+    std::printf("  calibration = %u\n", static_cast<unsigned>(ina.calibration()));
+
+    // The Current and Power registers are only updated by the next conversion
+    // after calibration (12-bit: about 0.6 ms for shunt + bus), so wait a moment.
+    vTaskDelay(pdMS_TO_TICKS(2));
+
+    float bus_v = 0.0f;
+    float shunt_mv = 0.0f;
+    float current_ma = 0.0f;
+    float power_mw = 0.0f;
+    const bool ok = ina.read_bus_voltage_v(bus_v) && ina.read_shunt_voltage_mv(shunt_mv) &&
+                    ina.read_current_ma(current_ma) && ina.read_power_mw(power_mw);
+    if (ok) {
+        std::printf("  bus %.3f V | shunt %.2f mV | current %.2f mA | power %.2f mW\n",
+                    static_cast<double>(bus_v), static_cast<double>(shunt_mv),
+                    static_cast<double>(current_ma), static_cast<double>(power_mw));
+    }
+    check(ok, "INA219 readings");
+}
+
 void run_board_check()
 {
     g_checks_failed = 0;
@@ -248,6 +279,11 @@ void run_board_check()
         check_mpu6050();
     } else {
         std::printf("MPU-6050 not found at 0x68 (skipping WHO_AM_I check)\n");
+    }
+    if (i2c_device_present(board::kIna219Address)) {
+        check_ina219();
+    } else {
+        std::printf("INA219 not found at 0x40 (skipping readings)\n");
     }
 
     std::printf("=== %s: %d check(s) failed ===\n",
